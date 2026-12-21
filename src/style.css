@@ -18,3 +18,9 @@
 .candidate-actions{display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px}.candidate-actions .choose{margin-top:8px}.steam-vote-link{color:var(--lime);font:10px 'DM Mono',monospace;text-decoration:none;white-space:nowrap}.steam-vote-link:hover{text-decoration:underline}@media(max-width:520px){.candidate-actions{grid-template-columns:1fr}.steam-vote-link{padding:0 14px 8px}}
 
 .participant-chip.voted{background:#c6f36b;color:#10120a;border-color:#c6f36b}
+
+/* Keep the tournament header compact so the active matchup fits on screen. */
+.content-head{padding:32px 0 18px}
+.content-head h1{font-size:clamp(38px,5.4vw,56px)}
+.match-area{padding:20px 0 22px}
+@media(max-width:680px){.content-head{padding:25px 0 16px}.content-head h1{font-size:36px}.match-area{padding:16px 0 18px}}
