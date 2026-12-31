@@ -3,9 +3,39 @@ export interface Env { DB:D1Database; GAMES_DB:D1Database; ROOMS:DurableObjectNa
 const json=(data:unknown,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json; charset=utf-8','access-control-allow-origin':'*'}});
 const uid=()=>crypto.randomUUID();
 async function digest(s:string){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
-async function room(env:Env,id:string,payload:unknown){return env.ROOMS.get(env.ROOMS.idFromName(id)).fetch('https://room/publish',{method:'POST',body:JSON.stringify(payload)});}
-async function state(env:Env,id:string){const row=await env.DB.prepare('SELECT state_json FROM tournaments WHERE id=?').bind(id).first<{state_json:string}>();return row?JSON.parse(row.state_json) as Tournament:null;}
-async function save(env:Env,id:string,t:Tournament){await env.DB.prepare('UPDATE tournaments SET state_json=? WHERE id=?').bind(JSON.stringify(t),id).run();const existing=await env.DB.prepare('SELECT id FROM matches WHERE tournament_id=?').bind(id).all<{id:string}>();const keep=new Set(t.matches.map(m=>m.id));const statements=existing.results.filter(m=>!keep.has(m.id)).map(m=>env.DB.prepare('DELETE FROM matches WHERE id=? AND tournament_id=?').bind(m.id,id));for(const m of t.matches)statements.push(env.DB.prepare('INSERT INTO matches(id,tournament_id,bracket_type,round,match_number,candidate1_id,candidate2_id,winner_id,loser_id,status,data) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET candidate1_id=excluded.candidate1_id,candidate2_id=excluded.candidate2_id,winner_id=excluded.winner_id,loser_id=excluded.loser_id,status=excluded.status,data=excluded.data').bind(m.id,id,m.bracket,m.round,m.number,m.a,m.b,m.winner,m.loser,m.status,JSON.stringify(m)));for(let i=0;i<statements.length;i+=50)await env.DB.batch(statements.slice(i,i+50));}
+type Settings={mode?:string;timerSeconds?:number};
+type TournamentRow=Record<string,unknown>;
+const rowFor=(env:Env,id:string)=>env.DB.prepare('SELECT * FROM tournaments WHERE id=?').bind(id).first<TournamentRow>();
+const currentMatch=(t:Tournament)=>t.matches.find(m=>m.id===t.currentMatchId&&m.status==='open');
+async function tally(env:Env,match:{id:string;a:string|null;b:string|null}) {
+ const {results}=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(match.id).all<{candidate_id:string;n:number}>();
+ return {a:results.find(x=>x.candidate_id===match.a)?.n||0,b:results.find(x=>x.candidate_id===match.b)?.n||0};
+}
+const deadline=(m:ReturnType<typeof currentMatch>,settings:Settings)=>m?.openedAt&&settings.timerSeconds?m.openedAt+settings.timerSeconds*1000:0;
+// One D1 transaction updates the bracket and its relational projection, together
+// with any vote/round mutations. Avoid rewriting unchanged matches.
+async function save(env:Env,id:string,t:Tournament,extra:D1PreparedStatement[]=[],status?:string){
+ const existing=await env.DB.prepare('SELECT id,data FROM matches WHERE tournament_id=?').bind(id).all<{id:string;data:string}>();
+ const previous=new Map(existing.results.map(m=>[m.id,m.data]));
+ const keep=new Set(t.matches.map(m=>m.id));
+ const removed=existing.results.filter(m=>!keep.has(m.id)).map(m=>m.id);
+ const changed=t.matches.filter(m=>previous.get(m.id)!==JSON.stringify(m));
+ const statements=[...extra];
+ for(let i=0;i<removed.length;i+=90){const ids=removed.slice(i,i+90);statements.push(env.DB.prepare(`DELETE FROM matches WHERE tournament_id=? AND id IN (${ids.map(()=>'?').join(',')})`).bind(id,...ids));}
+ // Eleven bindings per row, staying below D1's 100-parameter limit.
+ for(let i=0;i<changed.length;i+=9){const rows=changed.slice(i,i+9);statements.push(env.DB.prepare(`INSERT INTO matches(id,tournament_id,bracket_type,round,match_number,candidate1_id,candidate2_id,winner_id,loser_id,status,data) VALUES ${rows.map(()=>'(?,?,?,?,?,?,?,?,?,?,?)').join(',')} ON CONFLICT(id) DO UPDATE SET candidate1_id=excluded.candidate1_id,candidate2_id=excluded.candidate2_id,winner_id=excluded.winner_id,loser_id=excluded.loser_id,status=excluded.status,data=excluded.data`).bind(...rows.flatMap(m=>[m.id,id,m.bracket,m.round,m.number,m.a,m.b,m.winner,m.loser,m.status,JSON.stringify(m)])));}
+ statements.push(env.DB.prepare('UPDATE tournaments SET state_json=?,status=COALESCE(?,status) WHERE id=?').bind(JSON.stringify(t),status??null,id));
+ await env.DB.batch(statements);
+}
+async function settle(env:Env,id:string,t:Tournament,settings:Settings,notify:()=>void){
+ const m=currentMatch(t);if(!m)return false;
+ const due=deadline(m,settings),expired=!!due&&Date.now()>=due;
+ if(!expired&&settings.mode!=='automatic')return false;
+ const {a,b}=await tally(env,m);
+ const count=settings.mode==='automatic'?await env.DB.prepare('SELECT COUNT(*) n FROM participants WHERE tournament_id=?').bind(id).first<{n:number}>():null;
+ if((expired||(count?.n&&a+b>=count.n))&&a!==b){decideMatch(t,m.id,a,b);await save(env,id,t);notify();return false;}
+ return expired;
+}
 async function ensureOrganizerParticipant(env:Env,tournamentId:string,sessionHash:string){const existing=await env.DB.prepare('SELECT id FROM participants WHERE tournament_id=? AND session_hash=?').bind(tournamentId,sessionHash).first<{id:string}>();if(existing)return existing.id;const id=uid();let name='Организатор';for(let i=2;await env.DB.prepare('SELECT id FROM participants WHERE tournament_id=? AND name=?').bind(tournamentId,name).first();i++)name=`Организатор ${i}`;await env.DB.prepare('INSERT INTO participants(id,tournament_id,name,session_hash,joined_at) VALUES(?,?,?,?,?)').bind(id,tournamentId,name,sessionHash,new Date().toISOString()).run();return id;}
 async function handle(request:Request,env:Env){const u=new URL(request.url);if(request.method==='OPTIONS')return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-headers':'content-type,authorization,x-session-token,x-organizer-token','access-control-allow-methods':'GET,POST,OPTIONS'}});
  const parts=u.pathname.split('/').filter(Boolean);if(parts[0]!=='api')return env.ASSETS.fetch(request);
@@ -27,28 +57,92 @@ async function handle(request:Request,env:Env){const u=new URL(request.url);if(r
   const organizerParticipantId=await ensureOrganizerParticipant(env,id,organizerHash);const statements=candidates.map(c=>env.DB.prepare('INSERT INTO candidates(id,tournament_id,name,image_url,seed) VALUES(?,?,?,?,?)').bind(c.id,id,c.name,c.imageUrl||'',c.seed));for(let i=0;i<statements.length;i+=50)await env.DB.batch(statements.slice(i,i+50));await save(env,id,t);return json({id,organizerToken:organizer,organizerParticipantId,shareUrl:`${u.origin}/?room=${id}`});
  }
  if(parts[1]==='ws'&&parts[2]){const stub=env.ROOMS.get(env.ROOMS.idFromName(parts[2]));return stub.fetch(request);}
- const id=parts[1];if(!id)return json({error:'Not found'},404);const row=await env.DB.prepare('SELECT * FROM tournaments WHERE id=?').bind(id).first<Record<string,unknown>>();if(!row)return json({error:'Турнир не найден'},404);let t=JSON.parse(String(row.state_json)) as Tournament;const settings=JSON.parse(String(row.settings)) as {mode?:string;timerSeconds?:number};let timerExpired=false;if(request.method==='GET'&&settings.timerSeconds&&t.currentMatchId){const m=t.matches.find(x=>x.id===t.currentMatchId);if(m?.openedAt&&Date.now()>=m.openedAt+settings.timerSeconds*1000){const tally=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=tally.results.find(x=>x.candidate_id===m.a)?.n||0,b=tally.results.find(x=>x.candidate_id===m.b)?.n||0;if(a===b)timerExpired=true;else{decideMatch(t,m.id,a,b);await save(env,id,t);await room(env,id,{type:'update'});}}}
+ const id=parts[1];if(!id)return json({error:'Not found'},404);
+ // Every room operation, including GET's timeout reconciliation, is routed
+ // through the same room Durable Object instead of independent Worker requests.
+ return env.ROOMS.get(env.ROOMS.idFromName(id)).fetch(request);
+}
+async function handleRoom(request:Request,env:Env,id:string,notify:()=>void){
+ const parts=new URL(request.url).pathname.split('/').filter(Boolean);
+ const row=await rowFor(env,id);if(!row)return json({error:'Турнир не найден'},404);
+ let t=JSON.parse(String(row.state_json)) as Tournament;
+ const settings=JSON.parse(String(row.settings)) as Settings;
+ const timerExpired=await settle(env,id,t,settings,notify);
  if(request.method==='GET'){
   const participants=await env.DB.prepare('SELECT id,name,joined_at FROM participants WHERE tournament_id=? ORDER BY joined_at').bind(id).all();
   const displayedMatch=t.currentMatchId||t.matches.filter(m=>m.completedAt).sort((a,b)=>(b.completedAt||'').localeCompare(a.completedAt||''))[0]?.id||null;
-  let voters:{id:string;name:string}[]=[],hasVoted=false;
+  let voters:{id:string;name:string}[]=[],hasVoted=false,myVote:string|null=null;
   if(displayedMatch){const result=await env.DB.prepare('SELECT p.id,p.name FROM votes v JOIN participants p ON p.id=v.participant_id WHERE v.match_id=? ORDER BY v.created_at').bind(displayedMatch).all<{id:string;name:string}>();voters=result.results;}
-  if(t.currentMatchId){const authToken=request.headers.get('authorization')?.replace(/^Bearer\s+/i,'');if(authToken){const p=await env.DB.prepare('SELECT id FROM participants WHERE tournament_id=? AND session_hash=?').bind(id,await digest(authToken)).first<{id:string}>();if(p)hasVoted=!!await env.DB.prepare('SELECT id FROM votes WHERE match_id=? AND participant_id=?').bind(t.currentMatchId,p.id).first();}}
-  return json({id,name:row.name,description:row.description,status:row.status,settings,tournament:t,participants:participants.results,voters,hasVoted,timerExpired,counts:{participants:participants.results.length,votes:voters.length}});
+  if(t.currentMatchId){const authToken=request.headers.get('authorization')?.replace(/^Bearer\s+/i,'');if(authToken){const p=await env.DB.prepare('SELECT id FROM participants WHERE tournament_id=? AND session_hash=?').bind(id,await digest(authToken)).first<{id:string}>();if(p){const v=await env.DB.prepare('SELECT candidate_id FROM votes WHERE match_id=? AND participant_id=?').bind(t.currentMatchId,p.id).first<{candidate_id:string}>();myVote=v?.candidate_id??null;hasVoted=!!v;}}}
+  return json({id,name:row.name,description:row.description,status:row.status,settings,tournament:t,participants:participants.results,voters,hasVoted,myVote,timerExpired,counts:{participants:participants.results.length,votes:voters.length}});
  }
  const body=await request.json().catch(()=>({})) as Record<string,any>;const auth=request.headers.get('authorization')||'';const token=auth.replace(/^Bearer\s+/i,'');
- if(parts[2]==='join'&&request.method==='POST'){if(!body.name?.trim())return json({error:'Введите имя'},400);const participantId=uid(),session=uid();try{await env.DB.prepare('INSERT INTO participants(id,tournament_id,name,session_hash,joined_at) VALUES(?,?,?,?,?)').bind(participantId,id,body.name.trim(),await digest(session),new Date().toISOString()).run();}catch{return json({error:'Это имя уже занято в комнате'},409);}await room(env,id,{type:'update'});return json({participantId,sessionToken:session});}
+ const scoped=['vote','unvote','revote','restart','choose-winner','close'].includes(parts[2]);
+ if(scoped&&request.method==='POST'){
+  const match=currentMatch(t);
+  if(!match||body.matchId!==match.id||body.openedAt!==match.openedAt)return json({error:'Матч изменился. Обновите страницу и повторите действие.'},409);
+ }
+ if(parts[2]==='join'&&request.method==='POST'){if(!body.name?.trim())return json({error:'Введите имя'},400);const participantId=uid(),session=uid();try{await env.DB.prepare('INSERT INTO participants(id,tournament_id,name,session_hash,joined_at) VALUES(?,?,?,?,?)').bind(participantId,id,body.name.trim(),await digest(session),new Date().toISOString()).run();}catch{return json({error:'Это имя уже занято в комнате'},409);}notify();return json({participantId,sessionToken:session});}
  if(!token)return json({error:'Требуется токен сессии'},401);const hashed=await digest(token);const organizer=hashed===row.organizer_hash;const participant=await env.DB.prepare('SELECT id FROM participants WHERE tournament_id=? AND session_hash=?').bind(id,hashed).first<{id:string}>();
- if(parts[2]==='start'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(row.status!=='lobby')return json({error:'Турнир уже запущен'},409);await env.DB.prepare("UPDATE tournaments SET status='active' WHERE id=?").bind(id).run();const m=openNextMatch(t);if(m)m.openedAt=Date.now();await save(env,id,t);await room(env,id,{type:'update'});return json({match:m});}
- if(parts[2]==='next'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(t.currentMatchId)return json({error:'Сначала закройте текущий матч'},409);const m=openNextMatch(t);if(m)m.openedAt=Date.now();await save(env,id,t);await room(env,id,{type:'update'});return json({match:m});}
- if(parts[2]==='unvote'&&request.method==='POST'){const voter=participant||(organizer?{id:await ensureOrganizerParticipant(env,id,hashed)}:null);if(!voter)return json({error:'Участник не найден'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Голосование уже закрыто'},409);if(settings.timerSeconds&&m.openedAt&&Date.now()>=m.openedAt+settings.timerSeconds*1000)return json({error:'Время голосования истекло'},409);await env.DB.prepare('DELETE FROM votes WHERE match_id=? AND participant_id=?').bind(m.id,voter.id).run();await room(env,id,{type:'update'});return json({ok:true});}
-  if(parts[2]==='vote'&&request.method==='POST'){const voter=participant||(organizer?{id:await ensureOrganizerParticipant(env,id,hashed)}:null);if(!voter)return json({error:'Участник не найден'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open'||(body.candidateId!==m.a&&body.candidateId!==m.b))return json({error:'Голосование закрыто или кандидат не участвует'},409);if(settings.timerSeconds&&m.openedAt&&Date.now()>=m.openedAt+settings.timerSeconds*1000)return json({error:'Время голосования истекло'},409);try{await env.DB.prepare('INSERT INTO votes(id,match_id,participant_id,candidate_id,created_at) VALUES(?,?,?,?,?)').bind(uid(),m.id,voter.id,body.candidateId,new Date().toISOString()).run();}catch{return json({error:'Вы уже проголосовали'},409);}const all=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=all.results.find(x=>x.candidate_id===m.a)?.n||0,b=all.results.find(x=>x.candidate_id===m.b)?.n||0;const count=await env.DB.prepare('SELECT COUNT(*) n FROM participants WHERE tournament_id=?').bind(id).first<{n:number}>();if((settings.mode==='automatic'&&count?.n&&a+b>=count.n||settings.timerSeconds&&m.openedAt&&Date.now()>=m.openedAt+settings.timerSeconds*1000)&&a!==b){decideMatch(t,m.id,a,b);await save(env,id,t);}await room(env,id,{type:'update'});return json({ok:true,counts:{a,b}});}
- if((parts[2]==='revote'||parts[2]==='restart')&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Нет открытого матча'},409);await env.DB.prepare('DELETE FROM votes WHERE match_id=?').bind(m.id).run();m.votesA=0;m.votesB=0;if(settings.timerSeconds)m.openedAt=Date.now();await save(env,id,t);await room(env,id,{type:'update'});return json({ok:true});}
- if(parts[2]==='remove-participant'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(!body.participantId)return json({error:'Укажите участника'},400);await env.DB.prepare('DELETE FROM participants WHERE id=? AND tournament_id=?').bind(body.participantId,id).run();await room(env,id,{type:'update'});return json({ok:true});}
- if(parts[2]==='choose-winner'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Нет открытого матча'},409);const all=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=all.results.find(x=>x.candidate_id===m.a)?.n||0,b=all.results.find(x=>x.candidate_id===m.b)?.n||0;decideMatch(t,m.id,a,b,body.candidateId);await save(env,id,t);await room(env,id,{type:'update'});return json({ok:true});}
- if(parts[2]==='reset'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);await env.DB.prepare('DELETE FROM votes WHERE match_id IN (SELECT id FROM matches WHERE tournament_id=?)').bind(id).run();t=createTournament(t.candidates);await env.DB.prepare("UPDATE tournaments SET status='lobby' WHERE id=?").bind(id).run();await save(env,id,t);await room(env,id,{type:'update'});return json({ok:true});}
- if(parts[2]==='close'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m)return json({error:'Нет активного матча'},409);const all=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=all.results.find(x=>x.candidate_id===m.a)?.n||0,b=all.results.find(x=>x.candidate_id===m.b)?.n||0;if(a===b)return json({error:'Ничья: повторите голосование или выберите победителя',tie:true,counts:{a,b}},409);decideMatch(t,m.id,a,b);await save(env,id,t);await room(env,id,{type:'update'});return json({ok:true});}
+ if(parts[2]==='start'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(row.status!=='lobby')return json({error:'Турнир уже запущен'},409);const m=openNextMatch(t);if(m)m.openedAt=Date.now();await save(env,id,t,[],'active');notify();return json({match:m});}
+ if(parts[2]==='next'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(t.currentMatchId)return json({error:'Сначала закройте текущий матч'},409);const m=openNextMatch(t);if(m)m.openedAt=Date.now();await save(env,id,t);notify();return json({match:m});}
+ if(parts[2]==='unvote'&&request.method==='POST'){const voter=participant||(organizer?{id:await ensureOrganizerParticipant(env,id,hashed)}:null);if(!voter)return json({error:'Участник не найден'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Голосование уже закрыто'},409);if(settings.timerSeconds&&m.openedAt&&Date.now()>=m.openedAt+settings.timerSeconds*1000)return json({error:'Время голосования истекло'},409);await env.DB.prepare('DELETE FROM votes WHERE match_id=? AND participant_id=?').bind(m.id,voter.id).run();notify();return json({ok:true});}
+ if(parts[2]==='vote'&&request.method==='POST'){
+  const voter=participant||(organizer?{id:await ensureOrganizerParticipant(env,id,hashed)}:null);
+  if(!voter)return json({error:'Участник не найден'},403);
+  const m=currentMatch(t);
+  if(!m||(body.candidateId!==m.a&&body.candidateId!==m.b))return json({error:'Голосование закрыто или кандидат не участвует'},409);
+  if(deadline(m,settings)&&Date.now()>=deadline(m,settings))return json({error:'Время голосования истекло'},409);
+  if(await env.DB.prepare('SELECT id FROM votes WHERE match_id=? AND participant_id=?').bind(m.id,voter.id).first())return json({error:'Вы уже проголосовали'},409);
+  const counts=await tally(env,m);
+  const a=counts.a+Number(body.candidateId===m.a),b=counts.b+Number(body.candidateId===m.b);
+  const count=await env.DB.prepare('SELECT COUNT(*) n FROM participants WHERE tournament_id=?').bind(id).first<{n:number}>();
+  const insert=env.DB.prepare('INSERT INTO votes(id,match_id,participant_id,candidate_id,created_at) VALUES(?,?,?,?,?)').bind(uid(),m.id,voter.id,body.candidateId,new Date().toISOString());
+  if(settings.mode==='automatic'&&count?.n&&a+b>=count.n&&a!==b){decideMatch(t,m.id,a,b);await save(env,id,t,[insert]);}
+  else await insert.run();
+  notify();return json({ok:true,counts:{a,b}});
+ }
+ if((parts[2]==='revote'||parts[2]==='restart')&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Нет открытого матча'},409);const clear=env.DB.prepare('DELETE FROM votes WHERE match_id=?').bind(m.id);m.votesA=0;m.votesB=0;m.openedAt=Math.max(Date.now(),(m.openedAt??0)+1);await save(env,id,t,[clear]);notify();return json({ok:true});}
+ if(parts[2]==='remove-participant'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);if(!body.participantId)return json({error:'Укажите участника'},400);await env.DB.prepare('DELETE FROM participants WHERE id=? AND tournament_id=?').bind(body.participantId,id).run();notify();return json({ok:true});}
+ if(parts[2]==='choose-winner'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m||m.status!=='open')return json({error:'Нет открытого матча'},409);const all=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=all.results.find(x=>x.candidate_id===m.a)?.n||0,b=all.results.find(x=>x.candidate_id===m.b)?.n||0;if(body.candidateId!==m.a&&body.candidateId!==m.b)return json({error:'Победитель не участвует в матче'},400);decideMatch(t,m.id,a,b,body.candidateId);await save(env,id,t);notify();return json({ok:true});}
+ if(parts[2]==='reset'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const clear=env.DB.prepare('DELETE FROM votes WHERE match_id IN (SELECT id FROM matches WHERE tournament_id=?)').bind(id);t=createTournament(t.candidates);await save(env,id,t,[clear],'lobby');notify();return json({ok:true});}
+ if(parts[2]==='close'&&request.method==='POST'){if(!organizer)return json({error:'Только организатор'},403);const m=t.matches.find(x=>x.id===t.currentMatchId);if(!m)return json({error:'Нет активного матча'},409);const all=await env.DB.prepare('SELECT candidate_id,COUNT(*) n FROM votes WHERE match_id=? GROUP BY candidate_id').bind(m.id).all<{candidate_id:string;n:number}>();const a=all.results.find(x=>x.candidate_id===m.a)?.n||0,b=all.results.find(x=>x.candidate_id===m.b)?.n||0;if(a===b)return json({error:'Ничья: повторите голосование или выберите победителя',tie:true,counts:{a,b}},409);decideMatch(t,m.id,a,b);await save(env,id,t);notify();return json({ok:true});}
  return json({error:'Неизвестная операция'},404);
 }
 export default {fetch:async(request:Request,env:Env)=>{try{return await handle(request,env);}catch(error){console.error('API request failed',error);if(new URL(request.url).pathname.startsWith('/api/'))return json({error:'Ошибка API. Проверьте конфигурацию Worker и применение миграций D1.'},500);return new Response('Internal Server Error',{status:500});}}};
-export class TournamentRoom { state:DurableObjectState; constructor(state:DurableObjectState){this.state=state;} async fetch(request:Request){const url=new URL(request.url);if(url.pathname==='/publish'){const msg=await request.text();for(const ws of this.state.getWebSockets())try{ws.send(msg);}catch{}return new Response('ok');}if(request.headers.get('Upgrade')!=='websocket')return new Response('WebSocket required',{status:426});const pair=new WebSocketPair();this.state.acceptWebSocket(pair[1]);return new Response(null,{status:101,webSocket:pair[0]});}async webSocketMessage(){}}
+export class TournamentRoom {
+ private queue:Promise<unknown>=Promise.resolve();
+ constructor(private state:DurableObjectState,private env:Env){}
+ private serial<T>(work:()=>Promise<T>):Promise<T>{
+  const result=this.queue.then(work);
+  this.queue=result.catch(()=>{});
+  return result;
+ }
+ private notify=()=>{for(const ws of this.state.getWebSockets())try{ws.send(JSON.stringify({type:'update'}));}catch{}};
+ private async schedule(id:string){
+  const row=await rowFor(this.env,id);if(!row){await this.state.storage.deleteAlarm();return;}
+  const t=JSON.parse(String(row.state_json)) as Tournament,settings=JSON.parse(String(row.settings)) as Settings;
+  const m=currentMatch(t),due=deadline(m,settings);
+  if(due&&due>Date.now()){if(await this.state.storage.getAlarm()!==due)await this.state.storage.setAlarm(due);return;}
+  if(due)await settle(this.env,id,t,settings,this.notify);
+  await this.state.storage.deleteAlarm();
+ }
+ async fetch(request:Request){
+  const url=new URL(request.url);
+  if(url.pathname==='/publish'){this.notify();return new Response('ok');}
+  if(url.pathname.startsWith('/api/ws/')){
+   if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket')return new Response('WebSocket required',{status:426});
+   const pair=new WebSocketPair();this.state.acceptWebSocket(pair[1]);return new Response(null,{status:101,webSocket:pair[0]});
+  }
+  const id=url.pathname.split('/').filter(Boolean)[1];
+  return this.serial(async()=>{
+   if(await this.state.storage.get('roomId')!==id)await this.state.storage.put('roomId',id);
+   const response=await handleRoom(request,this.env,id,this.notify);
+   // A notification or alarm failure must not turn a committed vote into a rejected response.
+   try{await this.schedule(id);}catch(error){console.error('Tournament alarm scheduling failed',error);}
+   return response;
+  });
+ }
+ async alarm(){await this.serial(async()=>{const id=await this.state.storage.get<string>('roomId');if(id)await this.schedule(id);});}
+ async webSocketMessage(){}
+}
